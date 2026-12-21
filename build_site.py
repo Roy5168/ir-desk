@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DATA = ROOT / "data"
 TESS = "https://cdn.jsdelivr.net/npm/"
+VERSION = "1.0"  # 網站版本：每次改版進版號，並同步更新 CHANGELOG.md 與 git 標記（v<版號>）
 MARK = ".irdesk-site"  # 輸出資料夾的標記檔：只有帶這個檔的資料夾才會被清空重建
 
 
@@ -48,7 +49,7 @@ def build(out: Path):
         "base-uri 'none'",
         "object-src 'none'",
     ])
-    html = page.replace("/*CSS*/", css.strip(), 1).replace("__CSP__", csp, 1)
+    html = page.replace("/*CSS*/", css.strip(), 1).replace("__CSP__", csp, 1).replace("__VERSION__", VERSION, 1)
     i = html.index("/*SCRIPT*/")
     # 確保雜湊對應的是 <script> 與 </script> 之間的完整內容
     assert html[i - len("<script>\n"):i] == "<script>\n" and html[i + len("/*SCRIPT*/"):].startswith("\n</script>")

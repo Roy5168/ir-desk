@@ -34,3 +34,7 @@ python3 update.py --no-ai
 python3 build_site.py
 python3 -m http.server 8796 --bind 127.0.0.1 --directory _site
 ```
+
+## 版本
+
+目前版本見 `build_site.py` 的 `VERSION`（網頁頁尾也會顯示），各版內容見 [CHANGELOG.md](CHANGELOG.md)。
