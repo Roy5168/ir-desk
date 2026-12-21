@@ -2,8 +2,9 @@ name: 每日更新並發布
 
 on:
   schedule:
-    # 台灣時間 18:00。GitHub 的排程實測常延遲數小時，主要由本機 18:00 的 launchd 工作用 gh 觸發（workflow_dispatch），這裡只當備援
-    - cron: "0 10 * * *"
+    # 台灣時間 20:00 備援。主要由本機 18:00 的 launchd 工作用 gh 觸發（workflow_dispatch）；
+    # 錯開兩小時，避免與本機觸發同時連打觀測站（GitHub 排程常延遲數小時，只當備援）
+    - cron: "0 12 * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -89,9 +90,13 @@ jobs:
 
   report:
     needs: [update, deploy]
-    if: always() && needs.update.result == 'success' && needs.update.outputs.rc != '0' && needs.update.outputs.rc != ''
+    if: always() && needs.update.result == 'success' && (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || (needs.update.outputs.rc != '0' && needs.update.outputs.rc != ''))
     runs-on: ubuntu-latest
     steps:
       - run: |
-          echo "部分資料下載失敗（update.py 結束代碼 ${{ needs.update.outputs.rc }}），已抓到的資料照常發布，下次執行會自動補抓。"
+          if [ "${{ needs.deploy.result }}" = "failure" ] || [ "${{ needs.deploy.result }}" = "cancelled" ]; then
+            echo "資料已寫回版本庫，但網頁部署失敗（${{ needs.deploy.result }}），請重新執行本 workflow。"
+          else
+            echo "部分資料下載失敗（update.py 結束代碼 ${{ needs.update.outputs.rc }}），已抓到的資料照常發布（部署：${{ needs.deploy.result }}），下次執行會自動補抓。"
+          fi
           exit 1

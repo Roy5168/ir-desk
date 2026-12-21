@@ -62,6 +62,16 @@ def _mops_ctx():
 MOPS_CTX = _mops_ctx()
 SSL_CTX = ssl.create_default_context()
 
+# 整次執行的時間預算（GitHub Actions 工作 45 分鐘逾時，要留時間寫回與建站）：
+# 超過後不再發新請求，已抓到的照樣寫入
+T0 = time.monotonic()
+BUDGET = int(os.environ.get("IRDESK_BUDGET_MIN", "33")) * 60
+
+
+def left():
+    """剩餘秒數。"""
+    return BUDGET - (time.monotonic() - T0)
+
 
 def http(url, data=None, timeout=90, ctx=None, referer=None):
     """下載網址；data 為 dict 時以 POST 表單送出。回傳 bytes，失敗丟出例外。"""
@@ -77,6 +87,9 @@ def mops_post(page, form, ok, tries=3, waits=(5, 20, 60)):
     """POST 觀測站；回應須通過 ok(text) 檢查，否則等一下重試。全失敗回 None。"""
     last = ""
     for i in range(tries):
+        if left() < 60:
+            print(f"   ⚠ 已達本次執行時間上限，略過 {page}")
+            return None
         try:
             t = http(MOPS + page, form, ctx=MOPS_CTX).decode("utf-8", "replace")
             if ok(t):
@@ -85,7 +98,10 @@ def mops_post(page, form, ok, tries=3, waits=(5, 20, 60)):
         except Exception as e:  # noqa: BLE001  連線錯誤一律重試
             last = str(e)[:120]
         if i < tries - 1:
-            time.sleep(waits[min(i, len(waits) - 1)])
+            w = waits[min(i, len(waits) - 1)]
+            if left() - w < 60:
+                break
+            time.sleep(w)
     print(f"   ⚠ {page} 失敗：{last}")
     return None
 
@@ -136,17 +152,23 @@ def fetch_sessions(old):
         months.append((y, m))
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     print(f"① 公開資訊觀測站法人說明會一覽表（{months[0][0]}/{months[0][1]:02d}～{months[-1][0]}/{months[-1][1]:02d}，上市、上櫃、興櫃）")
-    mops, errors = [], []
+    mops, errors, failed = [], [], []
     for (y, mo) in months:
         for typ in ("sii", "otc", "rotc"):
             body = mops_post("ajax_t100sb02_1", {"encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1,
                                                   "TYPEK": typ, "year": y - 1911, "month": mo, "co_id": ""},
                              lambda t: "公司代號" in t or "查無資料" in t)
             time.sleep(1)
+            trs = re.findall(r"<tr class='(?:odd|even)' data-type='body'[^>]*>(.*?)</tr>", body or "", re.S)
+            # 有資料列標記卻一列都解析不到＝觀測站改版，視同抓取失敗（保留上次資料），不要默默變成 0 場
+            if body is not None and not trs and re.search(r"data-type=.?body", body, re.I):
+                print("   ⚠ %d/%02d %s 回應格式無法解析" % (y, mo, MK[typ][1]))
+                body = None
             if body is None:
                 errors.append("%d/%02d %s" % (y, mo, MK[typ][1]))
+                failed.append((y, mo, typ))
                 continue
-            for tr in re.findall(r"<tr class='(?:odd|even)' data-type='body'[^>]*>(.*?)</tr>", body, re.S):
+            for tr in trs:
                 td = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
                 if len(td) < 11:
                     continue
@@ -178,6 +200,20 @@ def fetch_sessions(old):
                 mops.append([name, "%s.%s" % (code, MK[typ][0]), start + " " + hhmm, "", place, summ, x, MK[typ][1]])
     if errors:
         print("   ⚠ 以下月份抓取失敗：%s" % "、".join(errors))
+        if len(failed) < len(months) * 3:
+            # 部分月份／市場失敗：保留上次抓到的同月份、同市場場次，避免網站上整批消失
+            old_ind = old.get("ind", {})
+            kept = 0
+            for r in old.get("raw", []):
+                if (r[6] or {}).get("src") != "mops":
+                    continue
+                code = r[1].split(".")[0]
+                omk = (old_ind.get(code) or [None, None])[1]
+                typ = "sii" if r[1].endswith(".TW") else "rotc" if omk == "興櫃" else "otc"
+                end = (r[6] or {}).get("end") or r[2][:10]
+                if (int(r[2][:4]), int(r[2][5:7]), typ) in failed and end >= keep_from:
+                    mops.append(list(r) + [MK[typ][1]]); kept += 1
+            print(f"   沿用上次資料 {kept} 場（失敗的月份下次會重抓）")
     # 同一場可能因跨月（起訖日）在兩個月份重複出現
     seen, uniq = set(), []
     for r in mops:
@@ -352,13 +388,12 @@ def update_news(raw):
                 return
         f["items"].append({k: v for k, v in it.items() if k not in ("c", "n") and v})
 
-    # (a) 當日重大訊息（含說明全文）：今天起往回 3 天，尚未「抓完整」的日子都抓
-    #     某日在隔天以後抓到才算完整；「當日」清單也包含前一日 17:30 以後的訊息。
-    for back in range(3, -1, -1):
+    # (a) 當日重大訊息（含說明全文）：近 7 天內尚未「抓完整」的日子，每次最多抓 4 天（觀測站連打會限流）；
+    #     今天、昨天優先。某日在隔天以後抓到才算完整；「當日」清單也包含前一日 17:30 以後的訊息。
+    pend = [b for b in range(0, 8) if days.get((TODAY - dt.timedelta(days=b)).strftime("%Y/%m/%d")) != "done"][:4]
+    for back in pend:
         d = TODAY - dt.timedelta(days=back)
         key = d.strftime("%Y/%m/%d")
-        if days.get(key) == "done":
-            continue
         t = mops_post("ajax_t05st02", {"encodeURIComponent": 1, "step": 0, "firstin": "true", "off": 1, "TYPEK": "all",
                                         "year": d.year - 1911, "month": d.month, "day": d.day},
                       lambda t: "發言日期" in t or "查無" in t, tries=4, waits=(30, 90, 180))
@@ -381,6 +416,8 @@ def update_news(raw):
     years = [TODAY.year] + ([TODAY.year - 1] if (TODAY - dt.timedelta(days=NEWS_DAYS)).year < TODAY.year else [])
     done01 = 0
     for c in due[:NEWS_T01_MAX]:
+        if left() < 15 * 60:
+            print("   （時間預算不足，其餘公司下次再抓）"); break
         ok = True
         for y in years:
             t = mops_post("ajax_t05st01", {"encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1, "keyword4": "",
@@ -407,6 +444,8 @@ def update_news(raw):
     need.sort(key=lambda x: x[1]["d"], reverse=True)
     got = 0
     for c, it in need[:NEWS_DETAIL_MAX]:
+        if left() < 12 * 60:
+            print("   （時間預算不足，其餘全文下次再補）"); break
         t = mops_post("ajax_t05st01", {"encodeURIComponent": 1, "step": 2, "firstin": 1, "off": 1,
                                         "TYPEK": it.get("typek") or "all", "co_id": c,
                                         "spoke_date": it["d"].replace("/", ""), "spoke_time": it["t"].replace(":", ""),
@@ -478,9 +517,12 @@ def update_ai(raw):
     path = DATA / "ai.json"
     ai = read_json(path, {})
     failed = ai.setdefault("_failed", {})
-    todo = []
+    todo, seen = [], set()
     for r in raw:
         f = r[6].get("zh")
+        if f in seen:
+            continue  # 同一份簡報出現在多場（跨日場次）只摘要一次
+        seen.add(f)
         if f and f.lower().endswith(".pdf") and f not in ai and failed.get(f, {}).get("n", 0) < AI_TRIES:
             d = dt.date(*map(int, r[2][:10].split("/")))
             todo.append((abs((d - TODAY).days), f, r))
@@ -498,18 +540,25 @@ def update_ai(raw):
     ok_all = True
     done_n = 0  # 本次成功幾份
     for _, fname, r in todo[:AI_MAX]:
+        if left() < 5 * 60:
+            print("   （時間預算不足，其餘下次再處理）"); break
+        write_json(path, ai)  # 每份完成就落盤：工作中途被終止也不會丟掉已付費的摘要
         code = r[1].split(".")[0]
         label = f"{r[0]}（{code}）{fname}"
         try:
-            pdf = http(NAS + fname, ctx=MOPS_CTX, timeout=120)
+            pdf = http(NAS + urllib.parse.quote(fname), ctx=MOPS_CTX, timeout=120)
         except Exception as e:  # noqa: BLE001
             print(f"   ⚠ {label} 下載失敗：{e}")
             failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1, "why": "下載失敗", "at": TODAY.isoformat()}
             ok_all = False
             continue
         if not pdf.startswith(b"%PDF"):
-            print(f"   ⚠ {label} 不是 PDF，略過")
-            failed[fname] = {"n": AI_TRIES, "why": "非 PDF 檔", "at": TODAY.isoformat()}
+            # 觀測站維護／限流時會以 HTTP 200 回網頁：算一次失敗、下次再試，不直接放棄
+            html_page = pdf[:600].lstrip().lower().startswith((b"<!doctype", b"<html", b"<"))
+            print(f"   ⚠ {label} {'下載到網頁而非簡報' if html_page else '不是 PDF'}，略過")
+            failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1 if html_page else AI_TRIES,
+                             "why": "下載失敗" if html_page else "非 PDF 檔", "at": TODAY.isoformat()}
+            ok_all = ok_all and not html_page
             continue
         if len(pdf) > PDF_MAX:
             print(f"   ⚠ {label} 檔案 {len(pdf) // 1048576}MB 過大，略過")
@@ -605,7 +654,8 @@ def main():
     data, ok = res
     old_keys = {(r[1], r[2]) for r in old.get("raw", [])}
     new_keys = {(r[1], r[2]) for r in data["raw"]}
-    # 行程內容沒變就不更新抓取時間，避免每天產生只差時間戳的 commit
+    # fetched＝每次抓取時間（網頁顯示「資料更新於」並判斷是否過期，所以每天都會有一個 commit）；
+    # changed＝行程內容最後變動的時間
     if old and old.get("raw") == data["raw"] and old.get("ind") == data["ind"]:
         data["meta"]["changed"] = old.get("meta", {}).get("changed", data["meta"]["fetched"])
     else:

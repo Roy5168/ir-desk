@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DATA = ROOT / "data"
+TESS = "https://cdn.jsdelivr.net/npm/"
 
 
 def js(obj):
@@ -36,10 +37,10 @@ def build(out: Path):
     digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode()
     csp = "; ".join([
         "default-src 'self'",
-        # 名片辨識（Tesseract.js）從 jsDelivr 載入，在瀏覽器內以 WebAssembly 執行
-        f"script-src 'sha256-{digest}' https://cdn.jsdelivr.net 'wasm-unsafe-eval'",
-        "worker-src blob: https://cdn.jsdelivr.net",
-        "connect-src 'self' https://cdn.jsdelivr.net",
+        # 名片辨識（Tesseract.js 7.0.0）從 jsDelivr 載入、在瀏覽器內以 WebAssembly 執行；只放行固定版本的路徑
+        f"script-src 'sha256-{digest}' {TESS}tesseract.js@7.0.0/dist/ {TESS}tesseract.js-core@7.0.0/ 'wasm-unsafe-eval'",
+        f"worker-src blob: {TESS}tesseract.js@7.0.0/dist/",
+        f"connect-src 'self' {TESS}tesseract.js-core@7.0.0/ {TESS}@tesseract.js-data/",
         "img-src 'self' data: blob:",
         "style-src 'unsafe-inline'",
         "form-action https://mopsov.twse.com.tw",
@@ -51,6 +52,13 @@ def build(out: Path):
     # 確保雜湊對應的是 <script> 與 </script> 之間的完整內容
     assert html[i - len("<script>\n"):i] == "<script>\n" and html[i + len("/*SCRIPT*/"):].startswith("\n</script>")
     html = html[:i - 1] + script + html[i + len("/*SCRIPT*/") + 1:]
+    out = out.resolve()
+    # 防呆：輸出資料夾會整個清空，不可指到專案本身、原始碼、資料或它們的上層
+    for p in (ROOT, SRC, DATA, ROOT / ".git"):
+        if out == p or out in p.parents:
+            sys.exit(f"輸出資料夾不可為 {out}")
+    if out.exists() and not (out / "index.html").exists() and any(out.iterdir()):
+        sys.exit(f"{out} 不是先前產生的網站資料夾，為避免誤刪不處理")
     if out.exists():
         shutil.rmtree(out)
     (out / "news").mkdir(parents=True)
