@@ -48,6 +48,18 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # 未設定時略過 AI 重點
         run: |
           set +e
+          # 20:00 的備援排程：今天 17:00 以後已成功抓過（本機 18:00 觸發的那次）就不再抓，
+          # 避免一天打兩次觀測站、AI 重點一天跑兩輪
+          if [ "${{ github.event_name }}" = "schedule" ] && python -c "
+          import json, datetime as d, sys
+          m = json.load(open('data/sessions.json'))['meta']
+          t = d.datetime.fromisoformat(m['fetched'])
+          sys.exit(0 if t.date() == d.datetime.now(t.tzinfo).date() and t.hour >= 17 and not m.get('mopsErrors') else 1)
+          "; then
+            echo "今天 18:00 已更新過，備援排程略過抓取"
+            echo "rc=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           python update.py
           rc=$?
           echo "rc=${rc}" >> "$GITHUB_OUTPUT"
