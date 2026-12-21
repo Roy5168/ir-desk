@@ -109,11 +109,12 @@ const dbPut=(s,k,v)=>dbDo(s,'readwrite',o=>o.put(v,k)),dbDel=(s,k)=>dbDo(s,'read
 let persistAsked=false
 const BC=window.BroadcastChannel?new BroadcastChannel('irdesk-notes'):null
 const bcast=(st,k)=>{try{BC&&BC.postMessage({st,k})}catch{}}
-if(BC)BC.onmessage=async({data:{st,k}={}})=>{try{if(st==='all'){try{saved=new Set(JSON.parse(localStorage.irDesk||'[]'))}catch{}if(!DIRTY.size)await loadStore();return}let v=await dbDo(st,'readonly',o=>o.get(k)),M={notes:NOTES,contacts:CONTACTS,clips:CLIPS}[st]
+if(BC)BC.onmessage=async({data:{st,k}={}})=>{try{if(st==='all'){try{saved=new Set(JSON.parse(localStorage.irDesk||'[]'))}catch{}let mine=[...DIRTY.values()];await loadStore();mine.forEach(n=>NOTES.set(n.k,n))
+if(curNote&&DIRTY.get(curNote.k)!==curNote){let v=NOTES.get(curNote.k);if(v&&v!==curNote){curNote=v;if(tab==='note'&&dlg.open){showTab();toast('另一個分頁還原了備份，這篇筆記已更新為最新內容')}}}return}let v=await dbDo(st,'readonly',o=>o.get(k)),M={notes:NOTES,contacts:CONTACTS,clips:CLIPS}[st]
 if(st==='kv'){if(v)KV[v.k]=v.v;if(k==='marks')MARKS=new Set(KV.marks||[]);if(k==='fav'){try{saved=new Set(JSON.parse(localStorage.irDesk||'[]'))}catch{}}}
 else if(M){v?M.set(k,v):M.delete(k)}
 // 正在編輯同一篇且本分頁沒有未存的修改：換成另一分頁的最新版本
-if(st==='notes'&&curNote&&curNote.k===k&&!DIRTY.has(curNote)){curNote=v||{k,status:'',view:'',todo:[]};if(tab==='note'&&dlg.open){showTab();toast('這篇筆記已在另一個分頁修改，已更新為最新內容')}}
+if(st==='notes'&&curNote&&curNote.k===k&&DIRTY.get(k)!==curNote){curNote=v||{k,status:'',view:'',todo:[]};if(tab==='note'&&dlg.open){showTab();toast('這篇筆記已在另一個分頁修改，已更新為最新內容')}}
 counts();if(!dlg.open){if(!$('#vList').hidden)render();else if(!$('#vNotes').hidden)renderNotes();else renderContacts()}}catch{}}
 async function store(s,k,v){try{v==null?await dbDel(s,k):await dbPut(s,k,v);if(!persistAsked&&navigator.storage&&navigator.storage.persist){persistAsked=true;navigator.storage.persist().catch(()=>{})}return true}
 catch(e){toast('⚠ 儲存失敗：'+(e&&e.message||e)+'。請先用「備份與還原」匯出，避免資料遺失。');return false}}
@@ -137,7 +138,7 @@ let cur=null,tab='info',curNote=null,saveT=null,URLS={}
 const dlg=$('dialog')
 function snapOf(r){return {name:r.name,code:r.code,sym:r.sym,dt:r.dt,place:r.placeText,mode:r.mode,broker:r.broker,ind:r.ind,market:r.market,zh:r.x.zh||'',en:r.x.en||'',note:r.note}}
 // 已不在行程清單的場次（已結束超過 7 天）：用筆記裡的快照組出一個簡化的場次
-function pseudo(n){let s=n.snap||{},[y,mo,d,h,mi]=(s.dt||'2000/01/01 00:00').match(/\d+/g).map(Number),start=Date.UTC(y,mo-1,d,h-8,mi)
+function pseudo(n){let s=n.snap||{},nums=String(s.dt||'').match(/\d+/g),[y,mo,d,h=0,mi=0]=(nums&&nums.length>=3?nums:[2000,1,1,0,0]).map(Number),start=Date.UTC(y,mo-1,d,h-8,mi)
 return {pseudo:true,nk:n.k,name:s.name||n.k,code:s.code||n.k.split('|')[0],sym:s.sym||'',dt:s.dt||'',day:(s.dt||'').slice(5,10),time:(s.dt||'').slice(-5),wd:wdOf(y,mo,d),placeText:s.place||'',place:s.place||'',mode:s.mode||'',broker:s.broker||'',ind:s.ind||'',market:s.market||'',note:s.note||'',x:{zh:s.zh,en:s.en},start,endMs:start+HOUR,link:''}}
 function openSession(r,t='info'){flushNote();cur=r;tab=t;curNote=noteOf(r)||{k:r.nk,status:'',view:'',todo:[]};dlg.classList.add('wide');showTab();if(!dlg.open)dlg.showModal()}
 function tabsHTML(){let n=curNote,f=cur.x&&cur.x.zh,c=[...CONTACTS.values()].filter(x=>x.code===cur.code).length
@@ -168,15 +169,17 @@ ${ta('ops','營運概況','營收、毛利率、產品組合、產能利用率�
 <label>標籤<input data-f="tags" value="${esc(n.tags||'')}" placeholder="以空白或逗號分隔，例：AI伺服器 擴產"></label>
 <p class="savedat" id="savedAt">${n.updated?'已儲存於 '+stamp(n.updated):'輸入後自動儲存在這個瀏覽器'}</p></div>`}
 function touchNote(){let n=curNote;n._rev=(n._rev||0)+1;n.updated=now();if(!n.created)n.created=n.updated;n.snap=cur.pseudo?(n.snap||{}):snapOf(cur)
-if(hasContent(n))NOTES.set(n.k,n);DIRTY.add(n);clearTimeout(saveT);saveT=setTimeout(flushNote,400);let s=$('#savedAt');if(s){s.className='savedat';s.textContent='儲存中…'}}
+if(hasContent(n))NOTES.set(n.k,n);DIRTY.set(n.k,n);clearTimeout(saveT);saveT=setTimeout(flushNote,400);let s=$('#savedAt');if(s){s.className='savedat';s.textContent='儲存中…'}}
 // DIRTY：尚未成功寫入資料庫的筆記；寫入失敗會留在這裡，下次切換、關閉或再輸入時重試，關閉分頁前會提醒
-const DIRTY=new Set()
+const DIRTY=new Map() // 筆記鍵 → 最新的待存筆記物件
 // 寫入一律排隊依序進行；每次修改遞增修訂號 _rev，寫入完成時修訂號沒變才算存好（寫入期間又輸入的內容會再存一次）
 let flushQ=Promise.resolve()
 function flushNote(){clearTimeout(saveT);saveT=null;return flushQ=flushQ.then(doFlush,doFlush)}
 async function doFlush(){if(!DIRTY.size)return
-for(let n of [...DIRTY]){let rev=n._rev,keep=hasContent(n);if(!keep&&NOTES.get(n.k)===n)NOTES.delete(n.k)
-let ok=await store('notes',n.k,keep?n:null),same=n._rev===rev;if(ok&&same){DIRTY.delete(n);bcast('notes',n.k)}else if(!ok&&!keep)NOTES.set(n.k,n)
+for(let n of [...DIRTY.values()]){let rev=n._rev,keep=hasContent(n)
+let ok=await store('notes',n.k,keep?n:null),same=n._rev===rev&&DIRTY.get(n.k)===n
+if(ok&&!keep&&NOTES.get(n.k)===n&&!hasContent(n))NOTES.delete(n.k)
+if(ok&&same){DIRTY.delete(n.k);bcast('notes',n.k)}
 if(ok&&!same&&!saveT)saveT=setTimeout(flushNote,400)
 let s=$('#savedAt');if(s&&curNote===n){s.className='savedat'+(ok?'':' err');s.textContent=!ok?'⚠ 儲存失敗，內容仍在畫面上，請勿關閉並先備份':!same?'儲存中…':keep?'已儲存於 '+stamp(n.updated):'已清空'}}
 counts();if(!$('#vList').hidden)render();else if(!$('#vNotes').hidden)renderNotes()}
@@ -239,7 +242,8 @@ return `<div class="cedit"><div class="cimg">${u?`<img src="${u}" alt="名片照
 <div class="fg"><div class="two">${CF.map(([k,l])=>`<label>${l}<input data-k="${k}" value="${esc(c[k]||'')}"${k==='email'?' type="email"':''}${k==='company'?' list="coList"':''}></label>`).join('')}</div><datalist id="coList">${companies().map(x=>`<option value="${esc(x[1])}（${esc(x[0])}）">`).join('')}</datalist><label>備註<textarea data-k="note" placeholder="例：2026/12 法說會後交換名片，負責 AI 伺服器業務">${esc(c.note||'')}</textarea></label>${c.ocr?`<details><summary class="muted">辨識原文</summary><pre class="raw">${esc(c.ocr)}</pre></details>`:''}</div>
 <div class="acts"><button id="cSave">儲存</button><button id="cCancel">取消</button>${CONTACTS.has(c.id)?'<button id="cDel">刪除</button>':''}</div></div>`}
 function companies(){let m=new Map();rows.forEach(r=>m.set(r.code,r.name));NOTES.forEach(n=>n.snap&&n.snap.code&&m.set(n.snap.code,n.snap.name));return [...m]}
-function readContactForm(){let c=editC;$$('.cedit [data-k]').forEach(i=>c[i.dataset.k]=i.value.trim());let m=(c.company||'').match(/^(.*)（(\w+)）$/);if(m){c.company=m[1];c.code=m[2]}else if(!c.code||!cur||cur.code!==c.code){let hit=companies().find(([k,n])=>n===c.company||k===c.company),was=CONTACTS.get(c.id);c.code=hit?hit[0]:(was&&was.company===c.company&&c.company?c.code||'':'')}return c}
+function readContactForm(){let c=editC;$$('.cedit [data-k]').forEach(i=>c[i.dataset.k]=i.value.trim());let m=(c.company||'').match(/^(.*)（(\w+)）$/);if(m){c.company=m[1];c.code=m[2]}else{let hit=companies().find(([k,n])=>n===c.company||k===c.company),was=CONTACTS.get(c.id)
+c.code=hit?hit[0]:c.company&&((was&&was.company===c.company)||(cur&&cur.code===c.code&&c.company.includes(cur.name)))?c.code||'':''}return c}
 async function downscale(file){let bmp;try{bmp=await createImageBitmap(file,{imageOrientation:'from-image'})}catch{bmp=await new Promise((ok,no)=>{let i=new Image();i.onload=()=>ok(i);i.onerror=()=>no(new Error('無法讀取這張圖片'));i.src=URL.createObjectURL(file)})}
 let w=bmp.width,h=bmp.height,s=Math.min(1,1800/Math.max(w,h)),cv=document.createElement('canvas');cv.width=Math.round(w*s);cv.height=Math.round(h*s);cv.getContext('2d').drawImage(bmp,0,0,cv.width,cv.height)
 return new Promise(ok=>cv.toBlob(ok,'image/jpeg',.86))}
@@ -330,7 +334,7 @@ for(let [st,key] of [['notes','k'],['contacts','id'],['clips','id']]){let os=t.o
 let kv=t.objectStore('kv'),g=kv.get('marks');g.onsuccess=()=>{marks=new Set([...((g.result&&g.result.v)||[]),...MARKS,...inMarks]);kv.put({k:'marks',v:[...marks]},'marks')}
 t.oncomplete=ok;t.onerror=()=>no(t.error||new Error('寫入失敗'));t.onabort=()=>no(t.error||new Error('寫入中止（可能是儲存空間不足），資料未變更'))})
 done.notes.forEach(n=>NOTES.set(n.k,n));done.contacts.forEach(c=>CONTACTS.set(c.id,c));done.clips.forEach(m=>CLIPS.set(m.id,m));MARKS=marks;KV.marks=[...marks];add.n=done.notes.length;add.c=done.contacts.length;add.k=done.clips.length
-let nf=saved.size;for(let k of arr(p.fav))saved.add(str(k));add.f=saved.size-nf;try{localStorage.irDesk=JSON.stringify([...saved])}catch{}
+let nf=saved.size;for(let k of arr(p.fav))saved.add(str(k));add.f=saved.size-nf;try{localStorage.irDesk=JSON.stringify([...saved])}catch{add.favErr=true}
 bcast('all','*') // 其他分頁整批重新讀取一次，不逐筆通知
 return add}
 async function backupHTML(){let est='';try{let e=await navigator.storage.estimate(),p=navigator.storage.persisted?await navigator.storage.persisted():false;est=`已使用約 ${(e.usage/1048576).toFixed(1)} MB${p?'・已設為持久保存':'・瀏覽器可能在空間不足時清除'}`}catch{}
@@ -353,7 +357,9 @@ if(t.dataset.f&&curNote){curNote[t.dataset.f]=t.value;touchNote();return}
 let td=t.closest('.todo');if(td&&curNote){let i=+td.dataset.i,it=curNote.todo[i];if(!it)return;if(t.dataset.t==='done'){it.done=t.checked;td.classList.toggle('done',t.checked)}else it[t.dataset.t]=t.value;touchNote()}})
 $('#detail').addEventListener('change',async e=>{let t=e.target
 if(t.dataset.f&&curNote&&t.tagName==='SELECT'){curNote[t.dataset.f]=t.value;touchNote()}
-if(t.id==='cfile'&&t.files[0]){readContactForm();let target=editC,job=++ocrJob,st=$('#ocrst');st.textContent='處理照片中…';BUSY.add(target);try{let img=await downscale(t.files[0]);if(!stillOn(target,job))return;readContactForm();target.img=img;redrawContact();runOCR(true)}catch(err){if(stillOn(target,job))$('#ocrst').textContent='⚠ '+err.message}finally{if(ocrJob===job)BUSY.delete(target)}}
+if(t.id==='cfile'&&t.files[0]){readContactForm();let target=editC,job=++ocrJob,st=$('#ocrst'),b=$('#cocr');st.textContent='處理照片中…';BUSY.add(target);if(b)b.disabled=true;let img=null
+try{img=await downscale(t.files[0])}catch(err){if(stillOn(target,job))$('#ocrst').textContent='⚠ '+err.message}finally{BUSY.delete(target);let b2=$('#cocr');if(b2&&stillOn(target,job))b2.disabled=false}
+if(img&&stillOn(target,job)){readContactForm();target.img=img;redrawContact();runOCR(true)}}
 if(t.id==='bkFile'&&t.files[0]){let box=$('#bkImp');try{let o=JSON.parse(await t.files[0].text());if(o.app!=='IR Desk'||o.kind!=='notes-backup')throw new Error('這不是 IR Desk 的筆記備份檔');pendingImport=o
 const cnt=k=>{let v=(o.counts||{})[k];return Number.isFinite(+v)&&v!==''&&v!=null?String(Math.max(0,Math.floor(+v))):'?'}
 box.innerHTML=`<p class="muted" style="white-space:normal">備份時間：${esc(stamp(Date.parse(o.at)))}・筆記 ${cnt('notes')}、聯絡人 ${cnt('contacts')}、補充 ${cnt('clips')}${cnt('fav')!=='?'?'、收藏 '+cnt('fav'):''}${o.enc?'・已加密':''}</p>${o.enc?'<input type="password" id="bkPwIn" placeholder="備份檔密碼" autocomplete="current-password">':''}<div class="acts"><button id="bkDoImp">還原並合併</button></div>`}catch(err){box.innerHTML=`<p class="warn">${esc(err.message||'檔案無法讀取')}</p>`}}})
@@ -362,7 +368,7 @@ let ocrJob=0
 const BUSY=new WeakSet() // 正在縮小照片的聯絡人：這段期間不可儲存，免得存成舊照片
 const stillOn=(target,job)=>editC===target&&ocrJob===job&&dlg.open&&!!$('.cedit')
 function redrawContact(){let d=$('#detail'),keep=cur?'':d.querySelector('h2')?.outerHTML||'';revoke();if(cur&&tab==='people')showTab();else d.innerHTML=keep+contactEditHTML(editC)}
-async function runOCR(auto){let target=editC,job=++ocrJob,b=$('#cocr');if(!target||!target.img)return;b&&(b.disabled=true)
+async function runOCR(auto){let target=editC;if(!target||!target.img||BUSY.has(target))return;let job=++ocrJob,b=$('#cocr');b&&(b.disabled=true)
 const st=m=>{if(stillOn(target,job)&&$('#ocrst'))$('#ocrst').textContent=m}
 try{let r=await ocrImage(target.img,st);if(!stillOn(target,job))return
 readContactForm();target.ocr=r.gray.trim()+'\n\n——（二值化）——\n'+r.bin.trim();let o=mergeCard(parseCard(r.gray),parseCard(r.bin)),filled=0
@@ -391,7 +397,7 @@ if(t.closest('#cCancel')){editC=null;return cur?showTab():(dlg.close())}
 if(t.closest('#cSave')){if(BUSY.has(editC)){toast('照片還在處理中，請稍候再儲存');return}let c=readContactForm();if(!c.name&&!c.company&&!c.img){toast('請至少填寫姓名或公司');return}c.updated=now();c.created=c.created||c.updated;if(await store('contacts',c.id,c)){CONTACTS.set(c.id,c);bcast('contacts',c.id);toast('已儲存聯絡人');editC=null;counts();if(cur)showTab();else{dlg.close();renderContacts()}}return}
 if(t.closest('#cDel')){if(!confirm('刪除這位聯絡人與名片照片？此動作無法復原（除非有備份）。'))return;let id=editC.id;if(!await store('contacts',id,null))return;CONTACTS.delete(id);bcast('contacts',id);editC=null;counts();if(cur)showTab();else{dlg.close();renderContacts()}return}
 if(t.closest('#bkExport')){let p1=$('#bkPw').value,p2=$('#bkPw2').value;if(p1!==p2){toast('兩次輸入的密碼不同');return}if(p1&&p1.length<6){toast('密碼至少 6 個字元');return}try{await exportBackup(p1);toast('已匯出備份檔，請存到安全的地方');$('#detail').innerHTML=await backupHTML()}catch(err){toast('⚠ 匯出失敗：'+err.message)}return}
-if(t.closest('#bkDoImp')){try{let r=await importBackup(pendingImport,($('#bkPwIn')||{}).value||'');pendingImport=null;counts();render();toast(`已還原：筆記 ${r.n}、聯絡人 ${r.c}、補充 ${r.k}${r.f?'、收藏 '+r.f:''}${r.skip?`；${r.skip} 筆本機較新、保留不動`:''}`);$('#detail').innerHTML=await backupHTML()}catch(err){toast('⚠ '+(err.message||err))}return}})
+if(t.closest('#bkDoImp')){try{let r=await importBackup(pendingImport,($('#bkPwIn')||{}).value||'');pendingImport=null;counts();render();toast(`已還原：筆記 ${r.n}、聯絡人 ${r.c}、補充 ${r.k}${r.f?'、收藏 '+r.f:''}${r.skip?`；${r.skip} 筆本機較新、保留不動`:''}${r.favErr?'；⚠ 收藏無法寫入這個瀏覽器（儲存空間受限），重新整理後會消失':''}`);$('#detail').innerHTML=await backupHTML()}catch(err){toast('⚠ '+(err.message||err))}return}})
 $('#close').onclick=()=>dlg.close()
 dlg.addEventListener('close',()=>{if(dlg.open)return;flushNote(); // close 事件是非同步送出：關閉後立刻又開啟時不可清掉新內容
 revoke();editC=null;cur=null;dlg.classList.remove('wide');$('#tabs').innerHTML='';if(!$('#vContacts').hidden)renderContacts();if(!$('#vNotes').hidden)renderNotes()})

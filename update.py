@@ -153,6 +153,7 @@ def fetch_sessions(old):
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     print(f"① 公開資訊觀測站法人說明會一覽表（{months[0][0]}/{months[0][1]:02d}～{months[-1][0]}/{months[-1][1]:02d}，上市、上櫃、興櫃）")
     mops, errors, failed = [], [], []
+    qset = {(y, mo, typ) for (y, mo) in months for typ in ("sii", "otc", "rotc")}
     for (y, mo) in months:
         for typ in ("sii", "otc", "rotc"):
             body = mops_post("ajax_t100sb02_1", {"encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1,
@@ -167,6 +168,10 @@ def fetch_sessions(old):
             # 欄位數或日期格式對不上的列過半＝表格改版，同樣視為失敗、沿用上次資料
             bad_rows = sum(1 for tr in trs if len(re.findall(r"<td[^>]*>", tr)) < 11
                            or not re.search(r"\d{2,3}/\d{1,2}/\d{1,2}", (re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S) + ["", "", ""])[2]))
+            # 沒有任何資料列時，必須明確寫著「查無資料」才算這個月份真的沒有場次
+            if body is not None and not trs and "查無資料" not in body:
+                print("   ⚠ %d/%02d %s 回應沒有資料列也沒有「查無資料」" % (y, mo, MK[typ][1]))
+                body = None
             if body is not None and trs and bad_rows * 2 > len(trs):
                 print("   ⚠ %d/%02d %s 表格欄位格式不符（%d/%d 列）" % (y, mo, MK[typ][1], bad_rows, len(trs)))
                 body = None
@@ -217,9 +222,10 @@ def fetch_sessions(old):
                 omk = (old_ind.get(code) or [None, None])[1]
                 typ = "sii" if r[1].endswith(".TW") else "rotc" if omk == "興櫃" else "otc"
                 end = (r[6] or {}).get("end") or r[2][:10]
-                # 跨月場次（起訖日不同月）在起、訖兩個月份都會出現：任一個月份失敗就沿用
-                hit = {(int(r[2][:4]), int(r[2][5:7]), typ), (int(end[:4]), int(end[5:7]), typ)} & set(failed)
-                if hit and end >= keep_from:
+                # 跨月場次（起訖日不同月）在起、訖兩個月份都會出現：本次查詢範圍內它該出現的月份全部失敗才沿用；
+                # 只要有一個月份抓成功，該場次的最新狀態（改時間、取消）就以新資料為準，避免新舊並列
+                want = {(int(r[2][:4]), int(r[2][5:7]), typ), (int(end[:4]), int(end[5:7]), typ)} & qset
+                if want and want <= set(failed) and end >= keep_from:
                     mops.append(list(r[:6]) + [dict(r[6] or {}), MK[typ][1]]); kept += 1
             print(f"   沿用上次資料 {kept} 場（失敗的月份下次會重抓）")
     # 同一場可能因跨月（起訖日）在兩個月份重複出現
@@ -410,6 +416,12 @@ def update_news(raw):
             daily_fail += 1
             continue
         rows = parse_t05st02(t)
+        nrow = len(re.findall(r"<tr class='(?:odd|even)'>", t))
+        if rows and len(rows) * 10 < nrow * 9:
+            # 解析得到的列數明顯少於表格列數＝格式異動，這天先不標記完成
+            print(f"   ⚠ 當日重大訊息 {key}：只解析到 {len(rows)}/{nrow} 列，下次再試")
+            daily_fail += 1
+            continue
         if not rows and "查無" not in t:
             print(f"   ⚠ 當日重大訊息 {key}：回應格式無法解析，下次再試")
             daily_fail += 1
@@ -442,7 +454,11 @@ def update_news(raw):
             if t is None:
                 ok = False; problems += 1
                 break
-            for it in parse_t05st01(t):
+            got01 = parse_t05st01(t)
+            if not got01 and "查無" not in t and "無資料" not in t:
+                ok = False; problems += 1  # 有表頭卻解析不到任何一列：格式異動，下次再抓
+                break
+            for it in got01:
                 if it["d"] >= cutoff:
                     merge(c, it)
         if ok:
@@ -471,6 +487,8 @@ def update_news(raw):
         b, law = parse_detail(t)
         if b:
             it["b"] = b; got += 1
+        else:
+            problems += 1  # 詳細頁抓到了卻找不到說明欄
         if law and not it.get("law"):
             it["law"] = law
     if need:
@@ -559,13 +577,15 @@ def update_ai(raw):
     print(f"（本次最多 {AI_MAX} 份）")
     import anthropic  # 只有要摘要時才需要
 
-    client = anthropic.Anthropic(max_retries=1)  # 重試由下次排程處理，避免拖過 workflow 時限
+    client = anthropic.Anthropic(max_retries=0)  # 不自動重試（下次排程再試），避免拖過 workflow 時限
     ok_all = True
     done_n = 0  # 本次成功幾份
-    streak = []  # 本次尚無成功時連續被拒（HTTP 400）的簡報
+    streak = []  # 本次尚無成功時「連續」被拒（HTTP 400）的簡報；中間有其他結果就重新計算
 
     def fail(fname, why, tmp=False, final=False):
-        n = failed.get(fname, {}).get("n", 0) + 1
+        prev = failed.get(fname) or {}
+        # 暫時性與非暫時性失敗分開計數：類型改變就從 1 重新算（下載失敗幾次不會讓之後一次格式錯誤就永久放棄）
+        n = (prev.get("n", 0) if bool(prev.get("tmp")) == bool(tmp) else 0) + 1
         failed[fname] = {"n": AI_TRIES if final else n, "why": why, "at": TODAY.isoformat(), **({"tmp": 1} if tmp else {})}
     for _, fname, r in todo[:AI_MAX]:
         if left() < 5 * 60:
@@ -578,13 +598,17 @@ def update_ai(raw):
         except Exception as e:  # noqa: BLE001
             print(f"   ⚠ {label} 下載失敗：{e}")
             fail(fname, "下載失敗", tmp=True)
+            streak.clear()
             ok_all = False
             continue
+        if left() < 5 * 60:
+            print("   （時間預算不足，其餘下次再處理）"); break
         if not pdf.startswith(b"%PDF"):
             # 觀測站維護／限流時會以 HTTP 200 回網頁：算一次失敗、下次再試，不直接放棄
             html_page = pdf[:600].lstrip().lower().startswith((b"<!doctype", b"<html", b"<"))
             print(f"   ⚠ {label} {'下載到網頁而非簡報' if html_page else '不是 PDF'}，略過")
             fail(fname, "下載失敗" if html_page else "非 PDF 檔", tmp=html_page, final=not html_page)
+            streak.clear()
             ok_all = ok_all and not html_page
             continue
         if len(pdf) > PDF_MAX:
@@ -595,7 +619,7 @@ def update_ai(raw):
                   "請整理這份法說會簡報的重點。")
         try:
             # 單次請求的時限不超過剩餘預算（保留 3 分鐘給寫檔、commit 與部署）
-            with client.with_options(timeout=max(60.0, left() - 180.0)).beta.messages.stream(
+            with client.with_options(timeout=min(600.0, max(60.0, left() - 180.0))).beta.messages.stream(
                 model=AI_MODEL,
                 max_tokens=16000,
                 betas=["server-side-fallback-2026-07-01"],
@@ -618,8 +642,9 @@ def update_ai(raw):
                 streak.append((fname, prev))
                 if len(streak) >= 3:
                     # 本次還沒有任何一份成功、且連續 3 份不同簡報都被拒：多半是請求格式或帳戶設定的問題，
-                    # 不是簡報本身的問題，還原這 3 份的失敗次數並停止本次摘要
-                    for f0, p0 in streak:
+                    # 停止本次摘要；只保留第一份的失敗次數（若真是那份簡報有問題，累計 3 次後就會讓位，
+                    # 不會天天卡在排頭），其餘 2 份還原
+                    for f0, p0 in streak[1:]:
                         if p0 is None: failed.pop(f0, None)
                         else: failed[f0] = p0
                     print("   ✗ 連續 3 份都被拒，先停止摘要，請檢查設定。")
@@ -639,16 +664,21 @@ def update_ai(raw):
             break
         except anthropic.APIStatusError as e:
             print(f"   ⚠ {label} API 錯誤 {e.status_code}，下次再試。")
+            fail(fname, f"API 錯誤 {e.status_code}", tmp=e.status_code >= 500 or e.status_code == 429)
+            streak.clear()
             ok_all = False
             continue
         except (anthropic.APIConnectionError, anthropic.APITimeoutError):
             print(f"   ⚠ {label} 連不上 API 或逾時，下次再試。")
+            fail(fname, "連不上 API", tmp=True)
+            streak.clear()
             ok_all = False
             continue
         if msg.stop_reason != "end_turn":
             why = {"refusal": "模型拒絕", "max_tokens": "輸出過長"}.get(msg.stop_reason, str(msg.stop_reason))
             print(f"   ⚠ {label} 未完成（{why}），不記錄。")
             fail(fname, why)
+            streak.clear()
             ok_all = False
             continue
         txt = next((b.text for b in msg.content if b.type == "text"), "")
@@ -657,6 +687,7 @@ def update_ai(raw):
         except ValueError:
             print(f"   ⚠ {label} 回傳格式不符，不記錄。")
             fail(fname, "格式不符")
+            streak.clear()
             ok_all = False
             continue
         u = msg.usage
