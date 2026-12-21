@@ -15,9 +15,10 @@ permissions:
   pages: write
   id-token: write
 
+# 同時只跑一個；後到的排隊等候（預設只留一個等候中的，推程式時可能把排隊中的抓資料工作取消掉）
 concurrency:
   group: update
-  cancel-in-progress: false
+  queue: max
 
 env:
   TZ: Asia/Taipei

@@ -19,12 +19,13 @@ ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DATA = ROOT / "data"
 TESS = "https://cdn.jsdelivr.net/npm/"
+MARK = ".irdesk-site"  # 輸出資料夾的標記檔：只有帶這個檔的資料夾才會被清空重建
 
 
 def js(obj):
     s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-    # 內嵌在 <script> 中：避免資料裡的 </script> 或 U+2028/2029 破壞程式
-    return s.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    # 內嵌在 <script> 中：所有 < 都轉成 \u003c（避免 </script>、<!-- 等組合破壞頁面），U+2028/2029 也跳脫
+    return s.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def build(out: Path):
@@ -57,8 +58,8 @@ def build(out: Path):
     for p in (ROOT, SRC, DATA, ROOT / ".git"):
         if out == p or out in p.parents:
             sys.exit(f"輸出資料夾不可為 {out}")
-    if out.exists() and not (out / "index.html").exists() and any(out.iterdir()):
-        sys.exit(f"{out} 不是先前產生的網站資料夾，為避免誤刪不處理")
+    if out.exists() and any(out.iterdir()) and not (out / MARK).exists() and out != ROOT / "_site":
+        sys.exit(f"{out} 不是本程式產生的網站資料夾（缺少 {MARK}），為避免誤刪不處理")
     if out.exists():
         shutil.rmtree(out)
     (out / "news").mkdir(parents=True)
@@ -70,6 +71,7 @@ def build(out: Path):
         if not p.stem.startswith("_"):
             shutil.copy2(p, out / "news" / p.name); n += 1
     (out / ".nojekyll").write_text("")
+    (out / MARK).write_text("由 build_site.py 產生；整個資料夾每次重建時會清空\n", encoding="utf-8")
     print(f"已產生 {out}/index.html（{len(html) // 1024} KB）、ai.json、news/ {n} 家")
 
 

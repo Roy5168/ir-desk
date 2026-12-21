@@ -164,6 +164,12 @@ def fetch_sessions(old):
             if body is not None and not trs and re.search(r"data-type=.?body", body, re.I):
                 print("   ⚠ %d/%02d %s 回應格式無法解析" % (y, mo, MK[typ][1]))
                 body = None
+            # 欄位數或日期格式對不上的列過半＝表格改版，同樣視為失敗、沿用上次資料
+            bad_rows = sum(1 for tr in trs if len(re.findall(r"<td[^>]*>", tr)) < 11
+                           or not re.search(r"\d{2,3}/\d{1,2}/\d{1,2}", (re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S) + ["", "", ""])[2]))
+            if body is not None and trs and bad_rows * 2 > len(trs):
+                print("   ⚠ %d/%02d %s 表格欄位格式不符（%d/%d 列）" % (y, mo, MK[typ][1], bad_rows, len(trs)))
+                body = None
             if body is None:
                 errors.append("%d/%02d %s" % (y, mo, MK[typ][1]))
                 failed.append((y, mo, typ))
@@ -193,8 +199,8 @@ def fetch_sessions(old):
                 if fz: x["zh"] = fz[0]
                 if fe: x["en"] = fe[0]
                 if web:
-                    w = H.unescape(web[0])
-                    x["web"] = w if re.match(r"https?://", w) else "http://" + w
+                    w = H.unescape(web[0]).strip()
+                    x["web"] = w if re.match(r"https?://", w, re.I) else "http://" + w
                 if links: x["links"] = links
                 if other and other.rstrip("。") not in ("無", "-", "－"): x["other"] = other
                 mops.append([name, "%s.%s" % (code, MK[typ][0]), start + " " + hhmm, "", place, summ, x, MK[typ][1]])
@@ -211,8 +217,10 @@ def fetch_sessions(old):
                 omk = (old_ind.get(code) or [None, None])[1]
                 typ = "sii" if r[1].endswith(".TW") else "rotc" if omk == "興櫃" else "otc"
                 end = (r[6] or {}).get("end") or r[2][:10]
-                if (int(r[2][:4]), int(r[2][5:7]), typ) in failed and end >= keep_from:
-                    mops.append(list(r) + [MK[typ][1]]); kept += 1
+                # 跨月場次（起訖日不同月）在起、訖兩個月份都會出現：任一個月份失敗就沿用
+                hit = {(int(r[2][:4]), int(r[2][5:7]), typ), (int(end[:4]), int(end[5:7]), typ)} & set(failed)
+                if hit and end >= keep_from:
+                    mops.append(list(r[:6]) + [dict(r[6] or {}), MK[typ][1]]); kept += 1
             print(f"   沿用上次資料 {kept} 場（失敗的月份下次會重抓）")
     # 同一場可能因跨月（起訖日）在兩個月份重複出現
     seen, uniq = set(), []
@@ -383,7 +391,7 @@ def update_news(raw):
         for old in f["items"]:
             if (old["d"], old["t"], old["s"]) == key:
                 for k, v in it.items():
-                    if v and not old.get(k):
+                    if k not in ("c", "n") and v and not old.get(k):
                         old[k] = v
                 return
         f["items"].append({k: v for k, v in it.items() if k not in ("c", "n") and v})
@@ -402,6 +410,10 @@ def update_news(raw):
             daily_fail += 1
             continue
         rows = parse_t05st02(t)
+        if not rows and "查無" not in t:
+            print(f"   ⚠ 當日重大訊息 {key}：回應格式無法解析，下次再試")
+            daily_fail += 1
+            continue
         n = 0
         for it in rows:
             if it["c"] in store and it["d"] >= cutoff:
@@ -513,6 +525,17 @@ AI_SYSTEM = """你是協助台灣金融機構投資研究人員準備法人說�
 - questions 列出 2 到 5 個研究人員可在問答時追問的問題，針對簡報中說明不足或值得追蹤的地方。"""
 
 
+def retry_ok(fl):
+    """這份簡報現在可以再試嗎？暫時性失敗（下載不到、網路）不設上限，但間隔 1、2、4、7 天退避；
+    其他失敗（模型拒絕、格式不符、請求被拒）累計 AI_TRIES 次就不再嘗試。"""
+    if not fl:
+        return True
+    if fl.get("tmp"):
+        wait = min(2 ** max(fl.get("n", 1) - 1, 0), 7)
+        return fl.get("at", "") <= (TODAY - dt.timedelta(days=wait)).isoformat()
+    return fl.get("n", 0) < AI_TRIES
+
+
 def update_ai(raw):
     path = DATA / "ai.json"
     ai = read_json(path, {})
@@ -523,7 +546,7 @@ def update_ai(raw):
         if f in seen:
             continue  # 同一份簡報出現在多場（跨日場次）只摘要一次
         seen.add(f)
-        if f and f.lower().endswith(".pdf") and f not in ai and failed.get(f, {}).get("n", 0) < AI_TRIES:
+        if f and f.lower().endswith(".pdf") and f not in ai and retry_ok(failed.get(f)):
             d = dt.date(*map(int, r[2][:10].split("/")))
             todo.append((abs((d - TODAY).days), f, r))
     todo.sort(key=lambda x: (x[0], x[1]))  # 離今天最近的場次先摘要（剛開完、即將召開的最有用）
@@ -536,9 +559,14 @@ def update_ai(raw):
     print(f"（本次最多 {AI_MAX} 份）")
     import anthropic  # 只有要摘要時才需要
 
-    client = anthropic.Anthropic()
+    client = anthropic.Anthropic(max_retries=1)  # 重試由下次排程處理，避免拖過 workflow 時限
     ok_all = True
     done_n = 0  # 本次成功幾份
+    streak = []  # 本次尚無成功時連續被拒（HTTP 400）的簡報
+
+    def fail(fname, why, tmp=False, final=False):
+        n = failed.get(fname, {}).get("n", 0) + 1
+        failed[fname] = {"n": AI_TRIES if final else n, "why": why, "at": TODAY.isoformat(), **({"tmp": 1} if tmp else {})}
     for _, fname, r in todo[:AI_MAX]:
         if left() < 5 * 60:
             print("   （時間預算不足，其餘下次再處理）"); break
@@ -546,28 +574,28 @@ def update_ai(raw):
         code = r[1].split(".")[0]
         label = f"{r[0]}（{code}）{fname}"
         try:
-            pdf = http(NAS + urllib.parse.quote(fname), ctx=MOPS_CTX, timeout=120)
+            pdf = http(NAS + urllib.parse.quote(fname), ctx=MOPS_CTX, timeout=max(30, min(120, left() - 240)))
         except Exception as e:  # noqa: BLE001
             print(f"   ⚠ {label} 下載失敗：{e}")
-            failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1, "why": "下載失敗", "at": TODAY.isoformat()}
+            fail(fname, "下載失敗", tmp=True)
             ok_all = False
             continue
         if not pdf.startswith(b"%PDF"):
             # 觀測站維護／限流時會以 HTTP 200 回網頁：算一次失敗、下次再試，不直接放棄
             html_page = pdf[:600].lstrip().lower().startswith((b"<!doctype", b"<html", b"<"))
             print(f"   ⚠ {label} {'下載到網頁而非簡報' if html_page else '不是 PDF'}，略過")
-            failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1 if html_page else AI_TRIES,
-                             "why": "下載失敗" if html_page else "非 PDF 檔", "at": TODAY.isoformat()}
+            fail(fname, "下載失敗" if html_page else "非 PDF 檔", tmp=html_page, final=not html_page)
             ok_all = ok_all and not html_page
             continue
         if len(pdf) > PDF_MAX:
             print(f"   ⚠ {label} 檔案 {len(pdf) // 1048576}MB 過大，略過")
-            failed[fname] = {"n": AI_TRIES, "why": "檔案過大", "at": TODAY.isoformat()}
+            fail(fname, "檔案過大", final=True)
             continue
         prompt = (f"公司：{r[0]}（{code}）\n法說會日期：{r[2]}\n觀測站擇要訊息：{r[5] or '無'}\n\n"
                   "請整理這份法說會簡報的重點。")
         try:
-            with client.beta.messages.stream(
+            # 單次請求的時限不超過剩餘預算（保留 3 分鐘給寫檔、commit 與部署）
+            with client.with_options(timeout=max(60.0, left() - 180.0)).beta.messages.stream(
                 model=AI_MODEL,
                 max_tokens=16000,
                 betas=["server-side-fallback-2026-07-01"],
@@ -584,12 +612,18 @@ def update_ai(raw):
         except anthropic.BadRequestError as e:
             print(f"   ⚠ {label} 請求被拒：{e.message}")
             ok_all = False
+            prev = failed.get(fname)
+            fail(fname, "請求被拒")
             if not done_n:
-                # 本次還沒有任何一份成功：多半是請求格式或帳戶設定的問題，不是這份簡報的問題，
-                # 停止本次摘要且不計入失敗次數，免得每份簡報都被誤判為無法摘要
-                print("   ✗ 第一份就被拒，先停止摘要，請檢查設定。")
-                break
-            failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1, "why": "請求被拒", "at": TODAY.isoformat()}
+                streak.append((fname, prev))
+                if len(streak) >= 3:
+                    # 本次還沒有任何一份成功、且連續 3 份不同簡報都被拒：多半是請求格式或帳戶設定的問題，
+                    # 不是簡報本身的問題，還原這 3 份的失敗次數並停止本次摘要
+                    for f0, p0 in streak:
+                        if p0 is None: failed.pop(f0, None)
+                        else: failed[f0] = p0
+                    print("   ✗ 連續 3 份都被拒，先停止摘要，請檢查設定。")
+                    break
             continue
         except anthropic.AuthenticationError:
             print("   ✗ ANTHROPIC_API_KEY 無效，停止摘要。")
@@ -607,14 +641,14 @@ def update_ai(raw):
             print(f"   ⚠ {label} API 錯誤 {e.status_code}，下次再試。")
             ok_all = False
             continue
-        except anthropic.APIConnectionError:
-            print(f"   ⚠ {label} 連不上 API，下次再試。")
+        except (anthropic.APIConnectionError, anthropic.APITimeoutError):
+            print(f"   ⚠ {label} 連不上 API 或逾時，下次再試。")
             ok_all = False
             continue
         if msg.stop_reason != "end_turn":
             why = {"refusal": "模型拒絕", "max_tokens": "輸出過長"}.get(msg.stop_reason, str(msg.stop_reason))
             print(f"   ⚠ {label} 未完成（{why}），不記錄。")
-            failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1, "why": why, "at": TODAY.isoformat()}
+            fail(fname, why)
             ok_all = False
             continue
         txt = next((b.text for b in msg.content if b.type == "text"), "")
@@ -622,7 +656,7 @@ def update_ai(raw):
             summary = json.loads(txt)
         except ValueError:
             print(f"   ⚠ {label} 回傳格式不符，不記錄。")
-            failed[fname] = {"n": failed.get(fname, {}).get("n", 0) + 1, "why": "格式不符", "at": TODAY.isoformat()}
+            fail(fname, "格式不符")
             ok_all = False
             continue
         u = msg.usage
@@ -630,6 +664,7 @@ def update_ai(raw):
                      "in": u.input_tokens, "out": u.output_tokens, "s": summary}
         failed.pop(fname, None)
         done_n += 1
+        streak.clear()
         print(f"   ✓ {label}（輸入 {u.input_tokens:,}／輸出 {u.output_tokens:,} tokens）")
     # 只保留還在行程裡、或 180 天內產生的摘要
     live = {r[6].get("zh") for r in raw}
