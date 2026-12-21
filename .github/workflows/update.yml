@@ -46,6 +46,7 @@ jobs:
         if: github.event_name != 'push'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # 未設定時略過 AI 重點
+          IRDESK_AI_WATCH: ${{ vars.AI_WATCH }}                  # 只替這些股票代號產生 AI 重點；未設定時略過
         run: |
           set +e
           # 20:00 的備援排程：今天 17:00 以後已成功抓過（本機 18:00 觸發的那次）就不再抓，

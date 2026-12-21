@@ -46,7 +46,10 @@ NEWS_T01_MAX = int(os.environ.get("IRDESK_T01_MAX", "40"))      # 每次最多�
 NEWS_DETAIL_MAX = int(os.environ.get("IRDESK_DETAIL_MAX", "300"))  # 每次最多補抓幾則說明全文
 BODY_MAX = 3000            # 說明全文最多保留字數
 AI_MAX = int(os.environ.get("IRDESK_AI_MAX", "12"))             # 每次最多摘要幾份簡報（控制費用）
-AI_MODEL = "claude-opus-5-5"
+AI_MODEL = "claude-sonnet-5-5"   # 2026-12-21 起改用 Sonnet 5.5（費用約 Opus 5.5 的一半）
+# 只替關注清單裡的公司產生 AI 重點（控制費用）：GitHub Actions 變數 AI_WATCH，股票代號以空白或逗號分隔。
+# 清單放在 Actions 變數而非 repo 檔案，網站訪客看不到；未設定或空白＝不產生任何 AI 重點。
+AI_WATCH = {c for c in re.split(r"[\s,，、;；]+", os.environ.get("IRDESK_AI_WATCH", "").upper()) if re.fullmatch(r"[0-9A-Z]{4,6}", c)}
 AI_TRIES = 3               # 同一份簡報失敗幾次後不再重試
 PDF_MAX = 20 * 1024 * 1024 # 簡報超過 20MB 不送（base64 後會超過 API 單次 32MB 上限）
 
@@ -558,17 +561,23 @@ def update_ai(raw):
     path = DATA / "ai.json"
     ai = read_json(path, {})
     failed = ai.setdefault("_failed", {})
-    todo, seen = [], set()
+    todo, seen, other = [], set(), 0
     for r in raw:
         f = r[6].get("zh")
         if f in seen:
             continue  # 同一份簡報出現在多場（跨日場次）只摘要一次
         seen.add(f)
         if f and f.lower().endswith(".pdf") and f not in ai and retry_ok(failed.get(f)):
+            if r[1].split(".")[0].upper() not in AI_WATCH:
+                other += 1  # 不在關注清單：不摘要
+                continue
             d = dt.date(*map(int, r[2][:10].split("/")))
             todo.append((abs((d - TODAY).days), f, r))
     todo.sort(key=lambda x: (x[0], x[1]))  # 離今天最近的場次先摘要（剛開完、即將召開的最有用）
-    print(f"⑤ 簡報 AI 重點草稿：待處理 {len(todo)} 份", end="")
+    print(f"⑤ 簡報 AI 重點草稿：關注清單 {len(AI_WATCH)} 家，待處理 {len(todo)} 份（未關注略過 {other} 份）", end="")
+    if not AI_WATCH:
+        print("；未設定關注清單（Actions 變數 AI_WATCH），略過。")
+        return True
     if not todo:
         print(); return True
     if not os.environ.get("ANTHROPIC_API_KEY"):
