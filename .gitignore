@@ -1,0 +1,7 @@
+# 本機工作檔（舊版單檔 HTML、測試紀錄）不上傳
+local/
+_site/
+__pycache__/
+*.pyc
+.DS_Store
+.env

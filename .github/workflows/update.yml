@@ -1,0 +1,97 @@
+name: 每日更新並發布
+
+on:
+  schedule:
+    # 台灣時間 18:00。GitHub 的排程實測常延遲數小時，主要由本機 18:00 的 launchd 工作用 gh 觸發（workflow_dispatch），這裡只當備援
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "update.py", "build_site.py", ".github/workflows/update.yml"]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Taipei
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      rc: ${{ steps.fetch.outputs.rc }}
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main   # 排隊等候的 run 要拿最新的 main，否則前一個 run 寫回資料後這裡 push 會被拒
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install anthropic==2.23.0
+
+      # update.py 結束代碼 2＝部分來源失敗：已抓到的照樣寫回並發布，最後再標示失敗
+      # 推程式（push）只重新建站，不抓資料，避免頻繁打觀測站
+      - name: 抓法說會行程、公司重大訊息、簡報 AI 重點
+        id: fetch
+        if: github.event_name != 'push'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # 未設定時略過 AI 重點
+        run: |
+          set +e
+          python update.py
+          rc=$?
+          echo "rc=${rc}" >> "$GITHUB_OUTPUT"
+          if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ]; then exit "${rc}"; fi
+          exit 0
+
+      - name: 資料有變動才寫回版本庫
+        id: commit
+        run: |
+          git config user.name "ir-desk-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then echo "資料沒有變動"; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git commit -q -m "資料更新 $(date '+%Y-%m-%d %H:%M')"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          # 抓資料期間有人推程式到 main 時 push 會被拒：rebase 到最新再推（資料提交只動 data/，不會與程式衝突）
+          for i in 1 2 3; do
+            git push && exit 0
+            git pull --rebase -q origin main || { git rebase --abort; exit 1; }
+          done
+          exit 1
+
+      - name: 建立網站
+        run: python build_site.py _site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: update
+    # 備援排程若資料沒變就不重新部署；手動觸發與推程式一律部署
+    if: needs.update.outputs.changed == 'true' || github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  report:
+    needs: [update, deploy]
+    if: always() && needs.update.result == 'success' && needs.update.outputs.rc != '0' && needs.update.outputs.rc != ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "部分資料下載失敗（update.py 結束代碼 ${{ needs.update.outputs.rc }}），已抓到的資料照常發布，下次執行會自動補抓。"
+          exit 1

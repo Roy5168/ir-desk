@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""把 src/ 的頁面、樣式、程式與 data/ 的資料組成網站（預設輸出到 _site/）。
+
+  _site/index.html      行程資料直接內嵌（第一次開啟就有畫面）
+  _site/ai.json         簡報 AI 重點草稿（網頁需要時才載入）
+  _site/news/<代號>.json 公司重大訊息（打開該公司時才載入）
+
+Content-Security-Policy 以內嵌程式的 SHA-256 雜湊放行，改程式後重新產生即可。
+用法：python build_site.py [輸出資料夾]
+"""
+import base64
+import hashlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SRC = ROOT / "src"
+DATA = ROOT / "data"
+
+
+def js(obj):
+    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    # 內嵌在 <script> 中：避免資料裡的 </script> 或 U+2028/2029 破壞程式
+    return s.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def build(out: Path):
+    sessions = json.loads((DATA / "sessions.json").read_text(encoding="utf-8"))
+    page = (SRC / "page.html").read_text(encoding="utf-8")
+    css = (SRC / "style.css").read_text(encoding="utf-8")
+    app = (SRC / "app.js").read_text(encoding="utf-8")
+    assert "/*DATA*/null" in app and "/*SCRIPT*/" in page and "/*CSS*/" in page and "__CSP__" in page
+    script = "\n" + app.replace("/*DATA*/null", js(sessions), 1) + "\n"
+    digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode()
+    csp = "; ".join([
+        "default-src 'self'",
+        # 名片辨識（Tesseract.js）從 jsDelivr 載入，在瀏覽器內以 WebAssembly 執行
+        f"script-src 'sha256-{digest}' https://cdn.jsdelivr.net 'wasm-unsafe-eval'",
+        "worker-src blob: https://cdn.jsdelivr.net",
+        "connect-src 'self' https://cdn.jsdelivr.net",
+        "img-src 'self' data: blob:",
+        "style-src 'unsafe-inline'",
+        "form-action https://mopsov.twse.com.tw",
+        "base-uri 'none'",
+        "object-src 'none'",
+    ])
+    html = page.replace("/*CSS*/", css.strip(), 1).replace("__CSP__", csp, 1)
+    i = html.index("/*SCRIPT*/")
+    # 確保雜湊對應的是 <script> 與 </script> 之間的完整內容
+    assert html[i - len("<script>\n"):i] == "<script>\n" and html[i + len("/*SCRIPT*/"):].startswith("\n</script>")
+    html = html[:i - 1] + script + html[i + len("/*SCRIPT*/") + 1:]
+    if out.exists():
+        shutil.rmtree(out)
+    (out / "news").mkdir(parents=True)
+    (out / "index.html").write_text(html, encoding="utf-8")
+    ai = DATA / "ai.json"
+    (out / "ai.json").write_text(ai.read_text(encoding="utf-8") if ai.exists() else "{}\n", encoding="utf-8")
+    n = 0
+    for p in (DATA / "news").glob("*.json"):
+        if not p.stem.startswith("_"):
+            shutil.copy2(p, out / "news" / p.name); n += 1
+    (out / ".nojekyll").write_text("")
+    print(f"已產生 {out}/index.html（{len(html) // 1024} KB）、ai.json、news/ {n} 家")
+
+
+if __name__ == "__main__":
+    build(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "_site")
